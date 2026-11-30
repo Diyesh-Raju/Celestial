@@ -20,7 +20,8 @@ import {
 // calls render(state) only when something changed.
 //
 //   fold  1 = open (inner display: typical agency | Celestial) … 0 = closed
-//         (cover display: Celestial only). Desktop holds it landscape; on
+//         (cover display: a lock screen, the date and a big glass clock over
+//         a photo of a gloved hand holding our card). Desktop holds it landscape; on
 //         phones it's held upright, so the top half folds down over the
 //         bottom like a lid and the cover reads sideways.
 //   fall  the entrance, after the iPhone 18 Pro page: 0 = lying flat, seen
@@ -79,6 +80,10 @@ const camDist = (fov: number) => HALF_H / Math.tan(THREE.MathUtils.degToRad(fov 
 const OVERFLOW = 0.24;
 /** On phones it also reaches this far past each side (px), into the section's padding. */
 const OVERFLOW_X = 16;
+/** The cover display's photo. */
+const COVER_PHOTO = "/fold/cover.webp";
+/** The lock screen's date, in India like the clock: "Mon 30 Nov". */
+const istDay = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short" });
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const lerp = THREE.MathUtils.lerp;
@@ -124,7 +129,11 @@ uniform sampler2D uClockS; // clock digits that stay
 uniform sampler2D uClockA; // digits leaving
 uniform sampler2D uClockB; // digits arriving
 uniform vec4 uClockRect;   // x, y, width, height on the screen (0–1, from the top left)
+uniform vec2 uClockPad;    // room above and below the numerals, as shares of its height (0: none kept)
 uniform float uClockT;
+uniform float uGlass;      // 1: the clock layers hold glass numerals' surfaces (glassClock.ts), 0: ink
+uniform vec2 uScreenPx;    // the screen's size, CSS px
+uniform vec3 uGlassPx;     // how far the glass's edge reaches for what it bends in, and its frost's radius (CSS px); the frost's mip level
 uniform float uReveal;
 uniform float uFade;
 uniform float uBright;
@@ -140,6 +149,41 @@ vec4 clockAt(sampler2D t, vec2 p) {
   float inside = step(0.0, p.x) * step(p.x, 1.0) * step(0.0, p.y) * step(p.y, 1.0);
   return texture2D(t, vec2(p.x, 1.0 - p.y)) * inside;
 }
+// The wallpaper at screen position s (0–1 from the top left), from the mip
+// level given (lookups at a set level, so they're safe in a branch)
+vec3 behind(vec2 s, float lod) {
+  return textureLod(uBase, uOrigin + s.x * uRight + s.y * uDown, lod).rgb;
+}
+// Liquid Glass, as on an iPhone's lock screen: a numeral (surface m,
+// premultiplied, its alpha already faded as needed) lying over c at screen
+// position s. Through its flat middle the wallpaper shows frosted and
+// lifted towards white. Round its rounded edge the glass bends in what lies
+// just beyond, is lit from above (bright where the edge faces up, shaded
+// where it faces down) and ends in a fine bright rim
+vec3 glassOver(vec3 c, vec4 m, vec2 s) {
+  if (m.a < 0.002) return c;
+  vec3 u = m.rgb / m.a;
+  vec2 n = u.xy * 2.0 - 1.0; // the surface's outward tilt (its sine): 0 flat, 1 upright at the edge
+  float tilt = min(length(n), 1.0);
+  vec2 px = 1.0 / uScreenPx;
+  vec2 p = s + n * uGlassPx.x * px;
+  vec2 r = uGlassPx.y * px;
+  vec3 b = behind(p, uGlassPx.z) * 0.2;
+  for (int i = 0; i < 8; i++) {
+    float t = float(i) * 0.7853982 + 0.39;
+    b += behind(p + vec2(cos(t), sin(t)) * r, uGlassPx.z) * 0.1;
+  }
+  vec3 g = mix(b, vec3(0.92, 0.9, 0.89), 0.2);
+  float f = dot(n, vec2(-0.34, -0.94)); // facing the light: up and a little left
+  // Towards the edge the glass reflects more (most where it faces the light)
+  g += pow(tilt, 1.5) * (0.1 + 0.3 * max(f, 0.0) + 0.08 * max(-f, 0.0));
+  // A shadow just inside the rim
+  g *= 1.0 - 0.18 * smoothstep(0.55, 0.85, tilt) * smoothstep(1.0, 0.88, tilt);
+  // The rim catches the light most where it runs across it (tops and
+  // bottoms, and the curves into them), less down the sides
+  g = mix(g, vec3(1.0, 0.98, 0.96), u.z * (0.62 + 0.38 * abs(f) / max(tilt, 0.001)));
+  return mix(c, clamp(g, 0.0, 1.0), m.a);
+}
 void main() {
   vec2 d = vUv - uOrigin;
   float sx = dot(d, uRight);
@@ -149,13 +193,26 @@ void main() {
   float a = r * uFade;
   vec4 rows = texture2D(uRows, vUv - uDown * (1.0 - r) * 0.014);
   vec3 c = texture2D(uBase, vUv).rgb * (1.0 - rows.a * a) + rows.rgb * a;
+  // The clock is sampled everywhere and masked to its rectangle (clockAt),
+  // not sampled inside a branch: lookups in a branch get no reliable mipmap
+  // level along its edge, which showed as a faint line where the lock
+  // screen's big clock ends
   vec2 cl = vec2((sx - uClockRect.x) / uClockRect.z, (sy - uClockRect.y) / uClockRect.w);
-  if (cl.x >= 0.0 && cl.x <= 1.0 && cl.y >= 0.0 && cl.y <= 1.0) {
-    // Soft top and bottom edges while the digits roll (none at rest)
-    float edge = mix(1.0, smoothstep(0.0, 0.3, cl.y) * smoothstep(1.0, 0.7, cl.y), 4.0 * uClockT * (1.0 - uClockT));
-    vec4 still = clockAt(uClockS, cl);
-    vec4 gone = clockAt(uClockA, cl + vec2(0.0, uClockT * 0.75)) * (1.0 - uClockT) * edge;
-    vec4 come = clockAt(uClockB, cl - vec2(0.0, (1.0 - uClockT) * 0.75)) * uClockT * edge;
+  // Soft top and bottom edges while the digits roll (none at rest). Where
+  // the clock keeps room round its numerals (the lock screen's), rolling
+  // digits also fade out across that room, so they never pass the
+  // rectangle's edge into the date or the photo; at rest it's empty
+  float edge = mix(1.0, smoothstep(0.0, 0.3, cl.y) * smoothstep(1.0, 0.7, cl.y), 4.0 * uClockT * (1.0 - uClockT));
+  if (uClockPad.x > 0.0) edge *= smoothstep(0.0, uClockPad.x, cl.y) * smoothstep(1.0, 1.0 - uClockPad.y, cl.y);
+  vec4 still = clockAt(uClockS, cl);
+  vec4 gone = clockAt(uClockA, cl + vec2(0.0, uClockT * 0.75)) * (1.0 - uClockT) * edge;
+  vec4 come = clockAt(uClockB, cl - vec2(0.0, (1.0 - uClockT) * 0.75)) * uClockT * edge;
+  if (uGlass > 0.5) {
+    vec2 s = vec2(sx, sy);
+    c = glassOver(c, still, s);
+    c = glassOver(c, gone, s);
+    c = glassOver(c, come, s);
+  } else {
     c = c * (1.0 - still.a) + still.rgb;
     c = c * (1.0 - gone.a) + gone.rgb;
     c = c * (1.0 - come.a) + come.rgb;
@@ -164,6 +221,17 @@ void main() {
   gl_FragColor = vec4(toLinear(c * uBright * (1.0 - g)), 1.0);
   #include <colorspace_fragment>
 }`;
+
+/** Loads and decodes an image; null if it fails, so the display falls back to its painted box. */
+function loadPhoto(src: string): Promise<HTMLImageElement | null> {
+  const img = new Image();
+  img.decoding = "async";
+  img.src = src;
+  return img.decode().then(
+    () => img,
+    () => null,
+  );
+}
 
 export type FoldSceneApi = {
   render: (s: FoldState) => void;
@@ -496,6 +564,15 @@ export async function createFoldScene({
   const camera = new THREE.PerspectiveCamera(FOV_FALL, 1, 1, 100);
   let camFov = NaN;
 
+  // Fetched while the scene builds. The phone falls in folded, so the cover
+  // (its lock screen over this photo) is the first thing seen: the first
+  // paint waits for it, though not for long, and the cover is repainted if it
+  // comes in later.
+  let photo: HTMLImageElement | null = null;
+  let coverPhoto: HTMLImageElement | null = null; // what the cover was last painted with
+  let coverDate = ""; // and the date on it
+  const photoLoad = loadPhoto(COVER_PHOTO).then((img) => (photo = img));
+
   await whenIdle();
   const pmrem = new THREE.PMREMGenerator(renderer);
   const studio = studioScene();
@@ -562,7 +639,11 @@ export async function createFoldScene({
         uClockA: { value: clockTex[1] },
         uClockB: { value: clockTex[2] },
         uClockRect: { value: new THREE.Vector4(0, 0, 0.0001, 0.0001) },
+        uClockPad: { value: new THREE.Vector2(0, 0) },
         uClockT: { value: 1 },
+        uGlass: { value: 0 },
+        uScreenPx: { value: new THREE.Vector2(1, 1) },
+        uGlassPx: { value: new THREE.Vector3(0, 0, 0) },
         uReveal: { value: 0 },
         uFade: { value: 1 },
         uOrigin: { value: new THREE.Vector2(0, 1) },
@@ -768,7 +849,16 @@ export async function createFoldScene({
     const ch = (L.upright ? CW : DH) * L.sClosed * L.ppu;
     const jobs: [Screen, number, number, (sc: Screen, k: number) => ClockSpot][] = [
       [inner, ow, oh, (sc, k) => paintInner(sc.layers, ow, oh, k, L.upright, fonts!)],
-      [cover, cw, ch, (sc, k) => paintCover(sc.layers, cw, ch, k, L.upright, fonts!)],
+      [
+        cover,
+        cw,
+        ch,
+        (sc, k) => {
+          coverPhoto = photo;
+          coverDate = istDay.format(new Date());
+          return paintCover(sc.layers, cw, ch, k, L.upright, fonts!, photo, coverDate);
+        },
+      ],
     ];
     for (const [sc, w, h, draw] of jobs) {
       await whenIdle();
@@ -787,6 +877,16 @@ export async function createFoldScene({
       sc.uniforms.uDown.value.set(L.upright ? 1 : 0, L.upright ? 0 : -1);
       sc.uniforms.uRight.value.set(L.upright ? 0 : 1, L.upright ? 1 : 0);
       sc.uniforms.uClockRect.value.set(spot.x / w, spot.y / h, spot.w / w, spot.h / h);
+      const g = spot.glass;
+      sc.uniforms.uClockPad.value.set(g ? g.top / spot.h : 0, g ? Math.max(0.001, (spot.h - g.top - g.m.dh) / spot.h) : 0);
+      // Glass numerals: the reach of their edges' bend and their frost, with
+      // the mip level that blurs about as far as the frost's taps are apart
+      sc.uniforms.uGlass.value = g ? 1 : 0;
+      sc.uniforms.uScreenPx.value.set(w, h);
+      if (g) {
+        const frost = g.m.dw * 0.03;
+        sc.uniforms.uGlassPx.value.set(g.m.dw * 0.07, frost, Math.max(0, Math.log2(frost * sc.scale * 0.75)));
+      }
       sc.spot = spot;
       sc.clockFrom = sc.clockTo = ""; // repaint the clock at the new size
     }
@@ -845,7 +945,11 @@ export async function createFoldScene({
     if (last) render(last, true);
   };
   layout();
+  await Promise.race([photoLoad, new Promise((done) => setTimeout(done, 2500))]);
   await paint();
+  void photoLoad.then((img) => {
+    if (img && img !== coverPhoto && !disposed) void paint();
+  });
   if (document.fonts && document.fonts.status !== "loaded")
     document.fonts.ready.then(() => {
       if (!disposed) void paint();
@@ -928,6 +1032,8 @@ export async function createFoldScene({
         sc.clockTex.forEach(upload);
         sc.clockFrom = s.clockFrom;
         sc.clockTo = s.clockTo;
+        // Past midnight, the lock screen's date needs repainting too
+        if (sc === cover && coverPhoto && istDay.format(new Date()) !== coverDate) void paint();
       }
       sc.uniforms.uClockT.value = clamp01(s.clockT);
     }

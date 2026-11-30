@@ -9,11 +9,12 @@ import { queueGpuSetup } from "@/lib/gpuQueue";
 import { Reveal } from "../Reveal";
 import type { FoldSceneApi } from "./foldScene";
 
-// "Unfold the difference": a foldable phone that swivels down into view the
-// first time you reach it (after the iPhone 18 Pro page), then opens and
-// closes with a slider (after the iPhone Duo viewer). Open, its one inner
-// screen sets a typical agency's box beside Celestial's burgundy one; closed,
-// the cover shows only ours.
+// "Unfold the difference": a foldable phone that swivels down into view,
+// folded shut, the first time you reach it (after the iPhone 18 Pro page),
+// then opens and closes with a slider (after the iPhone Duo viewer). Closed,
+// the cover shows its lock screen over a photo (the gloved hand holding our
+// card); open, its one inner screen sets a typical agency's box beside
+// Celestial's burgundy one.
 //
 // The points fade away slowly as it folds (following the slider, so dragging
 // back brings them straight back); once gone, they cascade in afresh, line by
@@ -27,14 +28,15 @@ import type { FoldSceneApi } from "./foldScene";
 // One rAF loop drives everything and only runs while something moves; nothing
 // re-renders through React.
 
-const HOLD = 0.3; // seconds lying flat before it swivels
-const SWIVEL = 1.6; // seconds to swivel down
+const HOLD = 0.1; // seconds lying flat before it swivels
+const SWIVEL = 1.2; // seconds to swivel down
 const STEP = 0.1; // arrow-key step
 const THUMB = 60; // thumb width, px
 const SNAP = 9; // px from an end at which the thumb snaps into it
 const BREAK = 16; // px to pull away from an end before the thumb lets go
 const STRETCH = 15; // most the thumb stretches while held at an end, px
-const REVEAL_IN = 1.0; // seconds for the points to cascade in
+const REVEAL_IN = 0.8; // seconds for the points to cascade in
+const LANDED = 0.97; // how far it has swivelled when the points start cascading in, so they arrive as it settles
 const FADE_OUT = 0.4; // time constant of the points fading as it folds, seconds
 const FADE_IN = 0.16; // and of them coming back when it's unfolded again
 const CLOCK_ROLL = 0.6; // seconds for the clock's digits to roll over
@@ -86,8 +88,9 @@ function cubicBezier(x1: number, y1: number, x2: number, y2: number) {
   };
 }
 
-// Slow to tip, quick through the middle, soft landing (Apple's swivel, a touch faster)
-const swivelEase = cubicBezier(0.62, 0, 0.22, 1);
+// Starts tipping straight away (lying flat it's edge-on, so a slow start
+// only looks like a wait), swings through at an unhurried pace, soft landing
+const swivelEase = cubicBezier(0.35, 0, 0.2, 1);
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const smoothstep = (a: number, b: number, v: number) => {
   const t = clamp01((v - a) / (b - a));
@@ -130,10 +133,10 @@ export function FoldCompare({ fallback }: { fallback: ReactNode }) {
     if (!stage || !canvas || !track || !mover || !thumb || !pill || !icon) return;
 
     const st = {
-      target: 1, // where the slider is (1 open, 0 closed)
-      fold: 1, // what the phone shows
+      target: 0, // where the slider is (1 open, 0 closed); it starts closed
+      fold: 0, // what the phone shows
       foldV: 0,
-      thumb: 1, // where the thumb is drawn
+      thumb: 0, // where the thumb is drawn
       thumbV: 0,
       stretch: 0, // px; + grows rightwards from the left edge, − leftwards from the right
       stretchV: 0,
@@ -145,15 +148,15 @@ export function FoldCompare({ fallback }: { fallback: ReactNode }) {
       t0: 0,
       innerReveal: 0, // cascade progress
       coverReveal: 0,
-      innerFade: 1, // visibility while folding
-      coverFade: 0,
+      innerFade: 0, // visibility while folding
+      coverFade: 1,
       clockFrom: istNow(),
       clockTo: "",
       clockP: 1, // roll-over progress
       visible: false,
       drawnThumb: NaN,
       drawnStretch: NaN,
-      ariaValue: "1",
+      ariaValue: "0",
     };
     let drag: { id: number; offset: number; direct: boolean; left: number; travel: number } | null = null;
     let scene: FoldSceneApi | null = null;
@@ -247,8 +250,8 @@ export function FoldCompare({ fallback }: { fallback: ReactNode }) {
       st.coverFade = ease(st.coverFade, coverTo);
       if (st.innerFade < 0.02) st.innerReveal = 0;
       if (st.coverFade < 0.02) st.coverReveal = 0;
-      const innerRest = st.fall >= 0.999 && st.fold >= 0.985;
-      const coverRest = st.fold <= 0.015;
+      const innerRest = st.fall >= LANDED && st.fold >= 0.985;
+      const coverRest = st.fall >= LANDED && st.fold <= 0.015;
       const grow = (cur: number, rest: boolean) => (rest && cur < 1 ? (reduced ? 1 : Math.min(1, cur + dt / REVEAL_IN)) : cur);
       st.innerReveal = grow(st.innerReveal, innerRest);
       st.coverReveal = grow(st.coverReveal, coverRest);
@@ -443,25 +446,35 @@ export function FoldCompare({ fallback }: { fallback: ReactNode }) {
     // Build the scene well before it's reached
     const nearby = new IntersectionObserver(([e]) => e.isIntersecting && load(), { rootMargin: "200% 0px" });
     nearby.observe(stage);
-    // Play once most of the stage is in view; animate only while it's on screen
+    // Play once a good part of the stage is in view; animate only while it's on screen
     const view = new IntersectionObserver(
       ([e]) => {
         st.visible = e.isIntersecting;
         if (!e.isIntersecting) return;
-        const enough = e.intersectionRatio >= 0.45 || e.intersectionRect.height >= window.innerHeight * 0.42;
+        const enough = e.intersectionRatio >= 0.35 || e.intersectionRect.height >= window.innerHeight * 0.35;
         if (enough) play();
         kick();
       },
       { threshold: [0, 0.15, 0.3, 0.45, 0.6, 0.8, 1] },
     );
     view.observe(stage);
-    // Scrolled well back up above it: set it up to fall again next time (like Apple's)
+    // Scrolled well back up above it: set it up to fall again next time (like
+    // Apple's), folded shut as the first time
     const rearm = new IntersectionObserver(
       ([e]) => {
         if (e.isIntersecting || e.boundingClientRect.top < 0 || st.phase !== "done" || reduced) return;
+        drag = null;
         st.phase = "armed";
         st.fall = 0;
-        st.innerReveal = 0;
+        st.target = st.fold = st.thumb = 0;
+        st.foldV = st.thumbV = 0;
+        st.stuck = null;
+        st.stretch = st.stretchV = st.stretchTo = 0;
+        st.innerFade = 0;
+        st.coverFade = 1;
+        st.innerReveal = st.coverReveal = 0;
+        drawThumb();
+        syncAria();
         draw();
       },
       { rootMargin: "0px 0px 100% 0px" },
@@ -528,15 +541,19 @@ export function FoldCompare({ fallback }: { fallback: ReactNode }) {
             <div ref={trackRef} className="relative mt-2 h-10 cursor-pointer touch-pan-y select-none">
               <div className="absolute inset-x-0 top-1/2 h-[17px] -translate-y-1/2 rounded-full border-[0.5px] border-ink/10 bg-taupe-light" />
               {/* The mover spans the thumb's travel; translating it by a percentage needs no measuring */}
-              <div ref={moverRef} className="absolute inset-y-0 left-0 w-[calc(100%-60px)] will-change-transform">
+              <div
+                ref={moverRef}
+                className="absolute inset-y-0 left-0 w-[calc(100%-60px)] will-change-transform"
+                style={{ transform: "translate3d(-100%, 0, 0)" }}
+              >
                 <div
                   ref={thumbRef}
                   role="slider"
                   tabIndex={0}
                   aria-valuemin={0}
                   aria-valuemax={1}
-                  aria-valuenow={1}
-                  aria-valuetext={valueText(1)}
+                  aria-valuenow={0}
+                  aria-valuetext={valueText(0)}
                   aria-labelledby="fold-slider-caption"
                   className="group absolute left-full top-0 h-10 w-[60px] touch-none outline-none"
                 >

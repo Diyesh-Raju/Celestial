@@ -1,5 +1,6 @@
 import { comparison } from "@/lib/data";
 import { LOGO_PATH } from "@/lib/logo";
+import { layoutGlass, paintGlass, type GlassMetrics } from "./glassClock";
 
 // The foldable's two displays, painted into canvases that the 3D scene uses
 // as screen textures. Sizes come in CSS pixels as the display appears on the
@@ -11,13 +12,17 @@ import { LOGO_PATH } from "@/lib/logo";
 //          plain one for a typical agency and a burgundy one for Celestial,
 //          rows lined up across the fold. On phones the device is held
 //          upright, so the boxes stack top and bottom instead.
-//   cover  the outer display, seen when closed: Celestial's box only.
+//   cover  the outer display, seen when closed: a lock screen. The photo
+//          as wallpaper, moved down to make room above the card for the date
+//          and a big Liquid Glass clock (glassClock.ts). Celestial's box
+//          only, if the photo hasn't loaded.
 //
 // Each display is painted in two layers so the scene can animate it:
 //   base  background, status bar, title and the boxes with their headers
 //   rows  the points themselves, on transparent (they cascade in and fade out)
-// The status bar's clock is painted on its own (paintClock), small, so the
-// live time can tick over without repainting the whole screen.
+// The clock is painted on its own (paintClock), so the live time can tick over
+// without repainting the whole screen: small in the status bar on the inner
+// display, big and glass on the cover's lock screen.
 //
 // The scene paints these at several times the on-screen pixel density, so
 // they hold up when the folding half swings towards the camera.
@@ -25,7 +30,18 @@ import { LOGO_PATH } from "@/lib/logo";
 export type FoldFonts = { sans: string; brand: string };
 export type ScreenLayers = { base: HTMLCanvasElement; rows: HTMLCanvasElement };
 /** Where the clock sits on a display, in CSS px of that display (screen orientation). */
-export type ClockSpot = { x: number; y: number; w: number; h: number; size: number; baseline: number; pad: number };
+export type ClockSpot = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  size: number;
+  baseline: number;
+  pad: number;
+  ink: string;
+  /** The lock screen's glass clock instead: its numerals' size, their top and centre within the spot. */
+  glass?: { m: GlassMetrics; top: number; cx: number };
+};
 /** The clock in three layers: digits that stay, digits leaving, digits arriving. */
 export type ClockLayers = { still: HTMLCanvasElement; from: HTMLCanvasElement; to: HTMLCanvasElement };
 
@@ -49,6 +65,8 @@ const SCREEN = {
   status: "#2f2b29",
   title: "#7d6e65",
 };
+/** Status bar ink over a dark photo. */
+const ON_PHOTO = "#f6efe8";
 
 const THEM = {
   card: "#fbf8f4",
@@ -337,12 +355,12 @@ function bars(c: CanvasRenderingContext2D, right: number, cy: number, h: number,
 }
 
 /** Signal and battery on the right; the time on the left is left blank for the live clock. */
-function statusBar(c: CanvasRenderingContext2D, w: number, sb: number, pad: number, rightInset = 0): ClockSpot {
+function statusBar(c: CanvasRenderingContext2D, w: number, sb: number, pad: number, rightInset = 0, ink = SCREEN.status): ClockSpot {
   const cy = sb * 0.6;
-  const bx = battery(c, w - pad - rightInset, cy, sb * 0.42, SCREEN.status);
-  bars(c, bx - sb * 0.5, cy, sb * 0.42, SCREEN.status);
+  const bx = battery(c, w - pad - rightInset, cy, sb * 0.42, ink);
+  bars(c, bx - sb * 0.5, cy, sb * 0.42, ink);
   const inset = sb * 0.3;
-  return { x: pad - inset, y: 0, w: sb * 3.4, h: sb * 1.05, size: sb * 0.5, baseline: cy + sb * 0.18, pad: inset };
+  return { x: pad - inset, y: 0, w: sb * 3.4, h: sb * 1.05, size: sb * 0.5, baseline: cy + sb * 0.18, pad: inset, ink };
 }
 
 /**
@@ -361,7 +379,7 @@ export function paintClock(layers: ClockLayers, spot: ClockSpot, scale: number, 
     c.clearRect(0, 0, w, h);
     c.setTransform(w / spot.w, 0, 0, h / spot.h, 0, 0);
     c.font = `600 ${spot.size}px ${fonts.sans}`;
-    c.fillStyle = SCREEN.status;
+    c.fillStyle = spot.ink;
     c.textAlign = "center";
     c.textBaseline = "alphabetic";
     return c;
@@ -369,6 +387,10 @@ export function paintClock(layers: ClockLayers, spot: ClockSpot, scale: number, 
   const still = ctx(layers.still);
   const leaving = ctx(layers.from);
   const arriving = ctx(layers.to);
+  if (spot.glass) {
+    paintGlassClock(still, leaving, arriving, spot.glass, w / spot.w, from, to);
+    return;
+  }
   let digit = 0;
   for (const d of "0123456789") digit = Math.max(digit, still.measureText(d).width);
   const colon = still.measureText(":").width + spot.size * 0.06;
@@ -394,9 +416,39 @@ export function paintClock(layers: ClockLayers, spot: ClockSpot, scale: number, 
   });
 }
 
+/**
+ * The glass clock in its three layers. Its numerals are proportional (the
+ * "1" is narrow) and centred, so a digit only stays put if it's unchanged
+ * and still in the same place; otherwise it rolls over with the rest.
+ */
+function paintGlassClock(
+  still: CanvasRenderingContext2D,
+  leaving: CanvasRenderingContext2D,
+  arriving: CanvasRenderingContext2D,
+  g: NonNullable<ClockSpot["glass"]>,
+  k: number,
+  from: string,
+  to: string,
+) {
+  const a = layoutGlass(to, g.m);
+  const z = layoutGlass(from, g.m);
+  const ax = g.cx - a.width / 2;
+  const zx = g.cx - z.width / 2;
+  const same = from.length === to.length;
+  const stays = (i: number) => same && from[i] === to[i] && Math.abs(ax + a.xs[i] - (zx + z.xs[i])) < 0.01;
+  const keep: { ch: string; x: number }[] = [];
+  const come: { ch: string; x: number }[] = [];
+  const gone: { ch: string; x: number }[] = [];
+  [...to].forEach((ch, i) => (stays(i) ? keep : come).push({ ch, x: ax + a.xs[i] }));
+  [...from].forEach((ch, i) => !stays(i) && gone.push({ ch, x: zx + z.xs[i] }));
+  paintGlass(still, keep, g.top, g.m, k);
+  paintGlass(leaving, gone, g.top, g.m, k);
+  paintGlass(arriving, come, g.top, g.m, k);
+}
+
 /** Small caps title centred across the whole display, hinge and all. */
 function title(c: CanvasRenderingContext2D, fonts: FoldFonts, w: number, y: number, size: number) {
-  const str = "CELESTIAL VS. A TYPICAL AGENCY";
+  const str = "A TYPICAL AGENCY VS. CELESTIAL";
   c.font = `500 ${size}px ${fonts.sans}`;
   c.fillStyle = SCREEN.title;
   c.textBaseline = "alphabetic";
@@ -499,10 +551,103 @@ export function paintInner(
   return clock;
 }
 
+/** The card in the cover photo, as fractions of the image. */
+const CARD = { x: 176 / 1024, y: 319 / 1536, w: 662 / 1024, h: 389 / 1536 };
+/** Where the card's writing starts, as a share of its height (above it the card is blank). */
+const CARD_WRITING = 0.37;
+/** How much of the card the upright lock screen's clock stands over, as a share of its height. */
+const CLOCK_OVER_CARD = 0.2;
+/** Lock screen ink over the photo. */
+const DATE_INK = "rgba(246, 239, 232, 0.92)";
+/** The clock's numerals, as on an iPhone's stretched lock screen clock: height and stroke weight in digit widths. */
+const TALL = 3.95;
+const WEIGHT = 0.33;
+/** The widest time the clock can show ("12:44"), in digit widths. */
+const WIDEST = layoutGlass("12:44", { dw: 1, dh: TALL, s: WEIGHT }).width;
+
 /**
- * The cover display, seen when closed: Celestial's box only, with the selfie
- * camera top right. `sideways` (phones): the closed device lies landscape,
- * so the cover is wide and painted rotated into the texture.
+ * Draws `img` at x, y, w × h on a W × H screen, and fills whatever it leaves
+ * uncovered by stretching its outermost pixels outwards. The photo's
+ * backdrop is plain, so the join doesn't show.
+ */
+function photoOn(c: CanvasRenderingContext2D, img: HTMLImageElement, W: number, H: number, x: number, y: number, w: number, h: number) {
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  const e = 6; // source pixels to stretch
+  const o = 0.5; // overlap, so no seam shows between the pieces
+  c.imageSmoothingEnabled = true;
+  c.imageSmoothingQuality = "high";
+  const x1 = x + w;
+  const y1 = y + h;
+  const cols: [number, number, number, number][] = [[x, w, 0, iw]];
+  if (x > 0) cols.push([0, x + o, 0, e]);
+  if (x1 < W) cols.push([x1 - o, W - x1 + o, iw - e, e]);
+  const rows: [number, number, number, number][] = [[y, h, 0, ih]];
+  if (y > 0) rows.push([0, y + o, 0, e]);
+  if (y1 < H) rows.push([y1 - o, H - y1 + o, ih - e, e]);
+  // Edges and corners first, then the photo itself over the overlaps
+  for (const [dy, dh, sy, sh] of rows.slice().reverse())
+    for (const [dx, dw, sx, sw] of cols.slice().reverse()) c.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+/** Lays out the lock screen: where the photo goes, the date and the clock. */
+function lockScreen(W: number, H: number, iw: number, ih: number, sb: number, pad: number) {
+  if (W < H) {
+    // Upright: date and clock across the top, the clock as big as the widest
+    // time allows. Its feet stand over the card's blank top edge, as an
+    // iPhone's clock stands over its wallpaper, with the glass bending the
+    // card's edge; the writing stays clear
+    const k = W / iw;
+    const top = H * 0.135;
+    const dw = Math.min((W * 0.86) / WIDEST, (H * 0.42) / TALL);
+    const dh = dw * TALL;
+    const cardH = CARD.h * ih * k;
+    const cardTop = top + dh - cardH * CLOCK_OVER_CARD;
+    return {
+      photo: { x: 0, y: cardTop - CARD.y * ih * k, w: W, h: ih * k },
+      dateSize: Math.max(10, W * 0.052),
+      dateY: H * 0.112,
+      cx: W / 2,
+      top,
+      below: cardTop + cardH * CARD_WRITING - top - dh, // the room between the numerals and the card's writing
+      m: { dw, dh, s: dw * WEIGHT },
+      left: 0,
+      right: W,
+    };
+  }
+  // Lying sideways (phones): date and clock on the left, the card on the right
+  const k = (W * 0.47) / (CARD.w * iw);
+  const right = W * 0.47;
+  const regionW = right - pad;
+  const dateSize = Math.max(9, regionW * 0.11);
+  const room = H - sb - pad * 1.1 - dateSize * 1.9;
+  const dw = Math.min((regionW * 0.9) / WIDEST, room / TALL);
+  const dh = dw * TALL;
+  const blockTop = sb + (H - sb - pad * 0.5 - (dateSize * 1.9 + dh)) / 2;
+  return {
+    photo: {
+      x: W * 0.72 - (CARD.x + CARD.w / 2) * iw * k,
+      y: H * 0.54 - (CARD.y + CARD.h / 2) * ih * k,
+      w: iw * k,
+      h: ih * k,
+    },
+    dateSize,
+    dateY: blockTop + dateSize * 1.05,
+    cx: pad + regionW / 2,
+    top: blockTop + dateSize * 1.9,
+    below: H - (blockTop + dateSize * 1.9 + dh),
+    m: { dw, dh, s: dw * WEIGHT },
+    left: 0,
+    right: W * 0.5,
+  };
+}
+
+/**
+ * The cover display, seen when closed, with the selfie camera top right: a
+ * lock screen with `photo` as wallpaper and `date` over the glass clock, or
+ * Celestial's box if there's no photo. `sideways` (phones): the closed
+ * device lies landscape, so the cover is wide and painted rotated into the
+ * texture.
  */
 export function paintCover(
   layers: ScreenLayers,
@@ -511,16 +656,23 @@ export function paintCover(
   scale: number,
   sideways: boolean,
   fonts: FoldFonts,
+  photo: HTMLImageElement | null,
+  date: string,
 ): ClockSpot {
   const b = prepare(layers.base, cssW, cssH, scale, sideways);
   const r = prepare(layers.rows, cssW, cssH, scale, sideways);
-  screenBg(b, cssW, cssH);
   const sb = Math.min(28, Math.max(13, Math.min(cssW, cssH) * 0.065));
   const pad = Math.min(24, Math.max(10, Math.min(cssW, cssH) * 0.045));
+  const lock = photo && lockScreen(cssW, cssH, photo.naturalWidth, photo.naturalHeight, sb, pad);
+  if (lock) {
+    const { x, y, w, h } = lock.photo;
+    photoOn(b, photo, cssW, cssH, x, y, w, h);
+  } else screenBg(b, cssW, cssH);
 
   const hole = sb * 0.34;
   const hx = cssW - pad * 1.6 - hole * 0.4;
-  const clock = statusBar(b, cssW, sb, pad * 1.6, hole * 3);
+  // On the lock screen the time is the big clock, so the status bar leaves it out
+  let clock = statusBar(b, cssW, sb, pad * 1.6, hole * 3, lock ? ON_PHOTO : SCREEN.status);
   b.beginPath();
   b.arc(hx, sb * 0.6, hole, 0, Math.PI * 2);
   b.fillStyle = "#050304";
@@ -529,6 +681,28 @@ export function paintCover(
   b.arc(hx - hole * 0.25, sb * 0.6 - hole * 0.25, hole * 0.28, 0, Math.PI * 2);
   b.fillStyle = "rgba(90, 110, 160, 0.35)";
   b.fill();
+  if (lock) {
+    b.font = `600 ${lock.dateSize}px ${fonts.sans}`;
+    b.fillStyle = DATE_INK;
+    b.textAlign = "center";
+    b.textBaseline = "alphabetic";
+    b.fillText(date, lock.cx, lock.dateY);
+    // The clock's spot: its numerals with room above and below, stopping
+    // short of the date and the card's writing, so digits rolling over fade
+    // out across it before they reach either
+    const above = Math.min(lock.m.s * 1.2, (lock.top - lock.dateY) * 0.9);
+    const below = Math.min(lock.m.s * 1.2, lock.below * 0.95);
+    clock = {
+      ...clock,
+      x: lock.left,
+      y: lock.top - above,
+      w: lock.right - lock.left,
+      h: lock.m.dh + above + below,
+      glass: { m: lock.m, top: above, cx: lock.cx - lock.left },
+    };
+    // The points layer stays empty
+    return clock;
+  }
 
   const top = sb + pad * 0.25;
   const cw = cssW - pad * 2;
